@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Крипты Санкр-Тор — 2D web-прототип</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070b;overflow:hidden}
+  body{font-family:Georgia,"Times New Roman",serif;color:#e8dfcb}
+  #wrap{position:fixed;inset:0;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 40%,#10131c 0%,#05070b 70%)}
+  canvas{display:block;width:min(100vw,177.78vh);height:auto;aspect-ratio:16/9;background:#07090e;touch-action:none;box-shadow:0 0 80px rgba(0,0,0,.7)}
+  #hint{position:fixed;left:10px;bottom:8px;font:11px monospace;color:#5b6674;pointer-events:none;letter-spacing:.4px}
+  @media (prefers-reduced-motion:reduce){#hint{color:#8f887a}}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" aria-label="Игра Крипты Санкр-Тор"></canvas></div>
+<div id="hint">Пробел/клик — дальше · L — журнал · Esc — назад</div>
+
+<!-- ============================================================
+     ДАННЫЕ. Подставляются генератором scripts/build-2d-prototype.mjs
+     из public/data/*.json. В html можно открыть напрямую с диска.
+     ============================================================ -->
+<script type="application/json" id="data-story">__STORY__</script>
+<script type="application/json" id="data-characters">__CHARACTERS__</script>
+<script type="application/json" id="data-endings">__ENDINGS__</script>
+<script type="application/json" id="data-checks">__CHECKS__</script>
+<script type="application/json" id="data-ui">__UI__</script>
+
+<script>
+'use strict';
+
+/* ============================================================
+   1. DATA — все тексты и баланс приходят из JSON, не из кода
+   ============================================================ */
+const readJSON = (id) => JSON.parse(document.getElementById(id).textContent);
+const DATA = {
+  story: readJSON('data-story'),
+  characters: readJSON('data-characters'),
+  endings: readJSON('data-endings'),
+  checks: readJSON('data-checks'),
+  ui: readJSON('data-ui'),
+};
+
+/* ============================================================
+   2. CONFIG — размеры, палитры настроений, константы движка
+   ============================================================ */
+const W = 1280, H = 720;
+const MOODS = {
+  menu:    { top:'#080a11', bottom:'#1b1725', glow:'#6b5738', fog:'#5c6a80' },
+  mission: { top:'#06080d', bottom:'#151b24', glow:'#2f4d5e', fog:'#4d6274' },
+  dark:    { top:'#04050a', bottom:'#0e0f17', glow:'#3a2a4a', fog:'#3f4a5c' },
+  dawn:    { top:'#0b0e15', bottom:'#2b2230', glow:'#a9633a', fog:'#7a6a72' },
+};
+const COL = {
+  gold:'#d8b26a', parchment:'#e8dfcb', dim:'#c3b9a4', muted:'#8f887a',
+  panel:'rgba(18,20,28,.93)', border:'rgba(216,178,106,.45)', danger:'#c46a52',
+};
+
+/* ============================================================
+   3. UTIL — математика, цвет, окружности, перенос строк
+   ============================================================ */
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+const lerp = (a,b,t) => a + (b-a)*t;
+function rgba(hexStr, alpha) {
+  const s = hexStr.replace('#','');
+  const r = parseInt(s.slice(0,2),16), g = parseInt(s.slice(2,4),16), b = parseInt(s.slice(4,6),16);
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+function rr(ctx,x,y,w,h,r) {
+  r = Math.min(r, w/2, h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);
+  ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+function wrapText(ctx, text, maxWidth) {
+  const lines = [];
+  for (const paragraph of String(text).split('\n')) {
+    let line = '';
+    for (const word of paragraph.split(/\s+/)) {
+      const test = line ? line + ' ' + word : word;
+      if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = word; }
+      else line = test;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+function drawLines(ctx, lines, x, y, lineHeight) {
+  lines.forEach((line,i) => ctx.fillText(line, x, y + i*lineHeight));
+}
+
+/* ============================================================
+   4. LOGGER — журнал действий в памяти + localStorage + экспорт
+   ============================================================ */
+const logger = {
+  events: [],
+  key: 'sancr-tor-2d:log:v1',
+  append(type, detail) {
+    const event = {
+      t: new Date().toISOString(),
+      session: state.session ? state.session.id : 'none',
+      event: type,
+      ...(detail || {}),
+    };
+    this.events.push(event);
+    if (this.events.length > 500) this.events.shift();
+    try { localStorage.setItem(this.key, JSON.stringify(this.events)); } catch (_) {}
+    return event;
+  },
+  download() {
+    const text = this.events.map(e => JSON.stringify(e)).join('\n') + '\n';
+    const blob = new Blob([text], { type:'application/x-ndjson;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `sancr-tor-2d-log-${state.session ? state.session.id : 'session'}.jsonl`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    this.append('log_exported', { events: this.events.length });
+  },
+};
+
+/* ============================================================
+   5. SESSION / RULES — чистая логика без отрисовки
+   ============================================================ */
+const state = {
+  screen: 'title',
+  session: null,
+  time: 0,
+  mouse: { x:-1, y:-1 },
+  hitAreas: [],
+  showLog: false,
+  fullText: '',
+  reveal: 0,
+  choiceShownAt: 0,
+  checkResult: null,
+  notice: '',
+};
+
+function newSession() {
+  state.session = {
+    id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2,6),
+    startedAt: new Date().toISOString(),
+    episodeIndex: 0,
+    beatIndex: 0,
+    phase: 'beats',
+    records: [],
+    effects: { faith:0, unity:0, frost:0 },
+    flags: [],
+    ending: null,
+  };
+  logger.append('session_start', { version:'2d-web-prototype' });
+}
+function episode() { return DATA.story.episodes[clamp(state.session.episodeIndex, 0, DATA.story.episodes.length-1)]; }
+function currentCheck() {
+  const id = episode().check;
+  return id ? DATA.checks.checks.find(c => c.id === id) : null;
+}
+function startEpisode(index) {
+  state.session.episodeIndex = index;
+  state.session.beatIndex = 0;
+  state.session.phase = currentCheck() ? 'check' : 'beats';
+  state.checkResult = null;
+  state.choiceShownAt = 0;
+  state.screen = 'scene';
+  setStateText(currentCheck() ? 'Проверка' : episode().beats[0].text);
+  logger.append('episode_enter', { episode: episode().id, order: episode().order, location: episode().location });
+}
+function setStateText(text) { state.fullText = text; state.reveal = 0; }
+function applyEffects(effects, flags) {
+  for (const [k,v] of Object.entries(effects || {})) state.session.effects[k] = (state.session.effects[k] || 0) + v;
+  for (const f of flags || []) if (!state.session.flags.includes(f)) state.session.flags.push(f);
+}
+function rollCheck() {
+  const check = currentCheck();
+  const die = 1 + Math.floor(Math.random()*20);
+  const total = die + check.mod;
+  const success = total >= check.dc;
+  state.checkResult = { die, total, success, label: check.label };
+  applyEffects(success ? check.onSuccess.effects : check.onFailure.effects,
+               success ? check.onSuccess.flags : check.onFailure.flags);
+  logger.append('check', { check:check.id, die, mod:check.mod, dc:check.dc, total, success });
+  state.session.beatIndex = 0;
+  state.session.phase = 'beats';
+  setStateText(episode().beats[0].text);
+}
+function chooseOption(option) {
+  const ep = episode();
+  const latency = Date.now() - state.choiceShownAt;
+  applyEffects(option.effects, option.flags);
+  const record = {
+    t: new Date().toISOString(),
+    episode: ep.id,
+    order: ep.order,
+    option: option.id,
+    tag: option.tag,
+    latency_ms: latency,
+    effects: option.effects || {},
+    flags: option.flags || [],
+  };
+  state.session.records.push(record);
+  logger.append('choice', record);
+  let outcome = option.outcome;
+  for (const conditional of option.outcomeIf || []) {
+    if (state.session.flags.includes(conditional.hasFlag)) { outcome = conditional.outcome; break; }
+  }
+  state.session.phase = 'outcome';
+  setStateText(outcome);
+}
+function advanceScene() {
+  const s = state.session;
+  if (state.reveal < state.fullText.length) { state.reveal = state.fullText.length; return; }
+  const ep = episode();
+  if (s.phase === 'beats') {
+    if (s.beatIndex + 1 < ep.beats.length) {
+      s.beatIndex += 1;
+      setStateText(ep.beats[s.beatIndex].text);
+    } else {
+      s.phase = 'choice';
+      state.choiceShownAt = Date.now();
+    }
+    return;
+  }
+  if (s.phase === 'outcome') {
+    const next = s.episodeIndex + 1;
+    if (next < DATA.story.episodes.length) startEpisode(next);
+    else finishRun();
+  }
+}
+function finishRun() {
+  const tags = DATA.endings.index.tags || { C:0, G:1, D:2 };
+  const index = state.session.records.reduce((sum,r) => sum + (tags[r.tag] ?? 0), 0);
+  const ending = DATA.endings.endings.find(e => index >= e.min && index <= e.max) || DATA.endings.endings[0];
+  const counts = { C:0, G:0, D:0 };
+  state.session.records.forEach(r => { counts[r.tag] += 1; });
+  const max = Math.max(counts.C, counts.G, counts.D);
+  const leaders = ['C','G','D'].filter(t => counts[t] === max);
+  const tone = leaders.length === 1 ? leaders[0] : 'G';
+  const letterKey = tone === 'C' ? 'coping' : tone === 'D' ? 'avoidant' : 'mixed';
+  state.session.ending = { id:ending.id, title:ending.title, text:ending.text, letter:DATA.endings.letters[letterKey], index };
+  logger.append('ending', { ending:ending.id, reaction_index:index, dominant_tone:tone });
+  state.screen = 'debrief';
+  setStateText(ending.title);
+}
+function goBack() {
+  if (state.screen === 'scene' || state.screen === 'debrief') state.screen = 'map';
+  else if (state.screen === 'map') state.screen = 'title';
+}
+
+/* ============================================================
+   6. RENDER primitives — гладкая 2D без пиксель-арта
+   ============================================================ */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function resizeCanvas() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+function backdrop(moodKey) {
+  const m = MOODS[moodKey] || MOODS.mission;
+  const bands = 40;
+  for (let i=0;i<bands;i++) {
+    const t = i/(bands-1);
+    ctx.fillStyle = rgba(m.top,1);
+    const c1 = hexToRgb(m.top), c2 = hexToRgb(m.bottom);
+    const r = Math.round(lerp(c1.r,c2.r,Math.pow(t,.85)));
+    const g = Math.round(lerp(c1.g,c2.g,Math.pow(t,.85)));
+    const b = Math.round(lerp(c1.b,c2.b,Math.pow(t,.85)));
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(0, i*(H/bands), W, H/bands+1);
+  }
+  // Свет за аркой
+  const glow = ctx.createRadialGradient(900,320,20,900,320,430);
+  glow.addColorStop(0, rgba(m.glow,.28));
+  glow.addColorStop(1, rgba(m.glow,0));
+  ctx.fillStyle = glow; ctx.fillRect(400,0,880,720);
+  // Каменная арка
+  ctx.fillStyle = rgba(m.fog,.18);
+  ctx.beginPath();
+  ctx.moveTo(760,620); ctx.lineTo(760,330);
+  ctx.bezierCurveTo(760,210,1040,210,1040,330);
+  ctx.lineTo(1040,620); ctx.lineTo(990,620); ctx.lineTo(990,340);
+  ctx.bezierCurveTo(990,260,810,260,810,340);
+  ctx.lineTo(810,620); ctx.closePath(); ctx.fill();
+  // Пол с перспективой
+  ctx.fillStyle = 'rgba(4,5,8,.82)';
+  ctx.fillRect(0,620,W,100);
+  ctx.strokeStyle = rgba(m.fog,.12); ctx.lineWidth = 1;
+  for (let i=0;i<7;i++) {
+    const y = 620 + Math.pow(i/6,2)*100;
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+  for (let i=-5;i<=5;i++) {
+    ctx.beginPath(); ctx.moveTo(640+i*40,620); ctx.lineTo(640+i*180,720); ctx.stroke();
+  }
+  // Туман и пыль
+  for (let i=0;i<5;i++) {
+    const x = ((i*283 + Math.sin(state.time*.12+i)*50) % (W+400)) - 200;
+    const y = 430 + i*34 + Math.sin(state.time*.18+i)*18;
+    const g = ctx.createRadialGradient(x,y,0,x,y,260);
+    g.addColorStop(0, rgba(m.fog,.07)); g.addColorStop(1, rgba(m.fog,0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(x,y,260,90,0,0,Math.PI*2); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(230,215,180,.18)';
+  for (let i=0;i<26;i++) {
+    const x = (i*137) % W;
+    const y = (i*211 + Math.sin(state.time*.5+i)*12) % H;
+    ctx.beginPath(); ctx.arc(x,y,1.1,0,Math.PI*2); ctx.fill();
+  }
+}
+function hexToRgb(h) {
+  const s = h.replace('#','');
+  return { r:parseInt(s.slice(0,2),16), g:parseInt(s.slice(2,4),16), b:parseInt(s.slice(4,6),16) };
+}
+function figure(speakerId, x, baseY, scale) {
+  const def = DATA.characters.characters.find(c => c.id === speakerId) || DATA.characters.characters[0];
+  const p = def.palette || {};
+  const kind = def.figure || 'tall';
+  const breathe = Math.sin(state.time*1.2)*2;
+  const s = scale * (kind === 'broad' ? 1.16 : kind === 'small' ? .82 : 1);
+  const Hh = 300*s;
+  const headY = baseY - .86*Hh + breathe;
+  const shoulderY = baseY - .70*Hh + breathe;
+  const headR = .068*Hh;
+  const halfShoulder = .13*Hh*(kind === 'broad' ? 1.3 : 1);
+  const halfHip = .16*Hh;
+  const cloak = rgba(p.cloak || '#33404a',.96);
+  const cloth = rgba(p.cloth || '#8fa3b0',.92);
+  const skin = rgba(p.skin || '#d8b9a0',.95);
+  const hair = rgba(p.hair || '#c9b18a',.95);
+  const accent = rgba(p.accent || '#e8b45a',.9);
+  const metal = rgba(p.metal || '#b9c4cc',.9);
+  // тень
+  ctx.fillStyle = 'rgba(0,0,0,.35)';
+  ctx.beginPath(); ctx.ellipse(x, baseY+4, halfHip*1.7, 11*s, 0,0,Math.PI*2); ctx.fill();
+  if (kind === 'wraith') {
+    ctx.fillStyle = rgba(p.cloak || '#26323c',.75);
+    ctx.beginPath();
+    ctx.moveTo(x-halfShoulder,shoulderY);
+    ctx.quadraticCurveTo(x-halfHip,baseY-40*s,x-halfHip*.6,baseY);
+    ctx.lineTo(x,baseY-18*s); ctx.lineTo(x+halfHip*.8,baseY);
+    ctx.quadraticCurveTo(x+halfHip,baseY-60*s,x+halfShoulder,shoulderY);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = rgba(p.cloak || '#26323c',.95);
+    ctx.beginPath(); ctx.ellipse(x,headY,headR,headR*1.2,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = accent;
+    ctx.beginPath(); ctx.arc(x-headR*.35,headY,2.4*s,0,Math.PI*2); ctx.arc(x+headR*.35,headY,2.4*s,0,Math.PI*2); ctx.fill();
+    return;
+  }
+  // плащ
+  ctx.fillStyle = cloak;
+  ctx.beginPath();
+  ctx.moveTo(x-halfShoulder,shoulderY);
+  ctx.bezierCurveTo(x-halfShoulder*1.15,baseY-.55*Hh,x-halfHip,baseY-.35*Hh,x-halfHip,baseY);
+  ctx.quadraticCurveTo(x,baseY-12*s,x+halfHip,baseY);
+  ctx.bezierCurveTo(x+halfHip,baseY-.35*Hh,x+halfShoulder*1.15,baseY-.55*Hh,x+halfShoulder,shoulderY);
+  ctx.closePath(); ctx.fill();
+  // одежда и пояс
+  ctx.fillStyle = cloth;
+  ctx.beginPath();
+  ctx.moveTo(x-.055*Hh,shoulderY+.02*Hh); ctx.lineTo(x-.075*Hh,baseY-.05*Hh);
+  ctx.lineTo(x+.075*Hh,baseY-.05*Hh); ctx.lineTo(x+.055*Hh,shoulderY+.02*Hh);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = metal;
+  ctx.fillRect(x-.08*Hh, baseY-.33*Hh, .16*Hh, 7*s);
+  ctx.fillStyle = accent;
+  ctx.fillRect(x-.012*Hh, shoulderY+.03*Hh, .024*Hh, .13*Hh);
+  // плечи
+  ctx.fillStyle = cloak;
+  ctx.beginPath(); ctx.ellipse(x-halfShoulder*.78,shoulderY+5*s,.058*Hh,.04*Hh,0,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(x+halfShoulder*.78,shoulderY+5*s,.058*Hh,.04*Hh,0,0,Math.PI*2); ctx.fill();
+  // шея и голова
+  ctx.fillStyle = skin;
+  ctx.fillRect(x-.015*Hh, headY+headR*.5, .03*Hh, shoulderY-headY-headR*.3);
+  if (kind === 'hooded') {
+    ctx.fillStyle = cloak;
+    ctx.beginPath(); ctx.ellipse(x,headY-4*s,headR*1.6,headR*1.75,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = 'rgba(2,3,5,.55)';
+    ctx.beginPath(); ctx.arc(x,headY+3*s,headR*.82,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = skin;
+    ctx.beginPath(); ctx.arc(x,headY+3*s,headR*.62,0,Math.PI*2); ctx.fill();
+  } else {
+    ctx.fillStyle = hair;
+    ctx.beginPath(); ctx.ellipse(x,headY-headR*.3,headR*1.06,headR,0,0,Math.PI*2); ctx.fill();
+    if (kind === 'tall') {
+      ctx.beginPath();
+      ctx.moveTo(x-headR*.85,headY-headR*.6);
+      ctx.quadraticCurveTo(x-headR*1.5,headY+.16*Hh,x-headR*.5,headY+.17*Hh);
+      ctx.lineTo(x-headR*.3,headY); ctx.closePath(); ctx.fill();
+    }
+    ctx.fillStyle = skin;
+    ctx.beginPath(); ctx.arc(x,headY+headR*.08,headR*.86,0,Math.PI*2); ctx.fill();
+    if (kind === 'armored') {
+      ctx.fillStyle = metal;
+      ctx.beginPath(); ctx.ellipse(x-halfShoulder*.82,shoulderY-.005*Hh,.062*Hh,.042*Hh,0,0,Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x+halfShoulder*.82,shoulderY-.005*Hh,.062*Hh,.042*Hh,0,0,Math.PI*2); ctx.fill();
+    }
+  }
+}
+function panel(x,y,w,h,alpha) {
+  rr(ctx,x,y,w,h,14);
+  ctx.fillStyle = `rgba(18,20,28,${alpha == null ? .93 : alpha})`;
+  ctx.fill();
+  ctx.strokeStyle = COL.border; ctx.lineWidth = 1; ctx.stroke();
+}
+function register(x,y,w,h,fn) { state.hitAreas.push({x,y,w,h,fn}); }
+function button(x,y,w,h,label,fn,opts) {
+  opts = opts || {};
+  const hover = state.mouse.x >= x && state.mouse.x <= x+w && state.mouse.y >= y && state.mouse.y <= y+h;
+  rr(ctx,x,y,w,h,10);
+  const grad = ctx.createLinearGradient(x,y,x,y+h);
+  if (hover) { grad.addColorStop(0,'rgba(48,52,66,.98)'); grad.addColorStop(1,'rgba(30,34,46,.98)'); }
+  else { grad.addColorStop(0,'rgba(30,33,44,.95)'); grad.addColorStop(1,'rgba(19,22,30,.95)'); }
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = opts.primary ? COL.gold : 'rgba(216,178,106,.32)';
+  ctx.lineWidth = 1; ctx.stroke();
+  ctx.fillStyle = hover ? '#fff4da' : (opts.color || COL.parchment);
+  ctx.font = `${opts.size || 18}px Georgia, serif`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, x+w/2, y+h/2+1);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  register(x,y,w,h,fn);
+}
+function heading(text,x,y,size,color) {
+  ctx.fillStyle = color || COL.parchment;
+  ctx.font = `${size || 20}px Georgia, serif`;
+  ctx.fillText(text,x,y);
+}
+
+/* ============================================================
+   7. SCREENS — каждый экран — отдельная функция отрисовки
+   ============================================================ */
+function drawTitle() {
+  backdrop('menu');
+  figure('celestina', 930, 660, 1.18);
+  const g = ctx.createLinearGradient(0,0,700,0);
+  g.addColorStop(0,'rgba(6,8,13,.86)'); g.addColorStop(1,'rgba(6,8,13,0)');
+  ctx.fillStyle = g; ctx.fillRect(0,0,760,H);
+  heading('КРИПТЫ САНКР-ТОР',90,170,54,COL.parchment);
+  ctx.fillStyle = COL.gold; ctx.fillRect(90,190,360,2);
+  heading('2D web-прототип · гладкая графика · журнал действий',90,230,18,COL.dim);
+  heading('Десять эпизодов. Выборы, скрытые реакции, концовки.',90,266,16,COL.muted);
+  button(90,340,320,54,'Начать поход',() => { newSession(); state.screen='map'; },{primary:true,size:19});
+  button(90,410,320,48,'Показать журнал',() => { state.showLog = !state.showLog; },{size:16,color:COL.muted});
+  heading('Структура: DATA → RULES → RENDER → SCREENS → LOGGER',90,660,13,'#5f6a78');
+}
+function drawMap() {
+  backdrop('mission');
+  figure('celestina', 1160, 660, .95);
+  heading('Карта похода',70,80,34,COL.parchment);
+  heading('Выберите эпизод. Пройденные отмечены золотом.',70,112,14,COL.muted);
+  const nodes = DATA.story.episodes.map((ep,i) => ({
+    x: 150 + (i%5)*230, y: 240 + Math.floor(i/5)*230, ep, i,
+  }));
+  ctx.strokeStyle = 'rgba(216,178,106,.22)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  nodes.forEach((n,i) => { if (i===0) ctx.moveTo(n.x,n.y); else ctx.lineTo(n.x,n.y); });
+  ctx.stroke();
+  nodes.forEach(n => {
+    const done = state.session.records.some(r => r.episode === n.ep.id);
+    const active = n.i === state.session.episodeIndex;
+    const hover = Math.hypot(state.mouse.x-n.x,state.mouse.y-n.y) < 34;
+    ctx.beginPath(); ctx.arc(n.x,n.y,31,0,Math.PI*2);
+    ctx.fillStyle = done ? rgba(COL.gold,.28) : active ? rgba(COL.gold,.14) : 'rgba(18,22,30,.9)';
+    ctx.fill();
+    ctx.strokeStyle = done || active || hover ? COL.gold : 'rgba(216,178,106,.35)';
+    ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = COL.parchment; ctx.font = '18px Georgia, serif';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(String(n.ep.order), n.x, n.y+1);
+    ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+    ctx.fillStyle = COL.dim; ctx.font='13px Georgia, serif';
+    ctx.fillText(n.ep.title, n.x-46, n.y+52);
+    register(n.x-34,n.y-34,68,68,() => startEpisode(n.i));
+  });
+  button(70,660,200,44,'В меню',() => { state.screen='title'; },{color:COL.muted,size:15});
+}
+function drawScene() {
+  const ep = episode();
+  const mood = ep.mood || 'mission';
+  backdrop(state.session.phase === 'outcome' ? mood : mood);
+  const speaker = ep.beats[Math.min(state.session.beatIndex, ep.beats.length-1)].speaker;
+  figure(speaker === 'narrator' ? 'celestina' : speaker, 980, 640, 1.05);
+
+  heading(`${ep.title} · ${ep.location}`,60,60,22,COL.parchment);
+  const eff = state.session.effects;
+  heading(`Вера ${clamp(eff.faith||0,0,6)} · Сплочённость ${clamp(eff.unity||0,0,6)} · Холод ${clamp(eff.frost||0,0,10)}`,60,90,13,COL.muted);
+  ctx.textAlign='right'; ctx.fillStyle = COL.muted; ctx.font = '14px Georgia, serif';
+  ctx.fillText(`${ep.order} / ${DATA.story.episodes.length}`,W-60,60); ctx.textAlign='left';
+
+  panel(60,140,1160,500,.92);
+  const phase = state.session.phase;
+  const shown = state.fullText.slice(0,Math.floor(state.reveal));
+
+  if (phase === 'check') {
+    const check = currentCheck();
+    heading('ПРОВЕРКА',100,190,13,COL.gold);
+    heading(check.label,100,228,24,COL.parchment);
+    heading(`d20 + ${check.mod} против ${check.dc}`,100,266,15,COL.dim);
+    button(100,320,260,50,'Бросить d20',rollCheck,{primary:true});
+    return;
+  }
+  if (phase === 'beats') {
+    heading(speaker === 'narrator' ? 'Хроника' : speaker,100,190,13,COL.gold);
+    ctx.fillStyle = COL.parchment; ctx.font = '20px Georgia, serif';
+    drawLines(ctx, wrapText(ctx,shown,1080),100,234,30);
+    button(W-320,580,220,44,'Дальше',advanceScene,{primary:true,size:16});
+    return;
+  }
+  if (phase === 'choice') {
+    heading(ep.choice.prompt,100,196,21,COL.parchment);
+    ep.choice.options.forEach((o,i) => {
+      button(100,244+i*104,1080,80,`${i+1}. ${o.label}`,() => chooseOption(o),{size:17});
+    });
+    return;
+  }
+  heading('Хроника',100,190,13,COL.gold);
+  ctx.fillStyle = COL.parchment; ctx.font = '20px Georgia, serif';
+  drawLines(ctx, wrapText(ctx,shown,1080),100,234,30);
+  button(W-320,580,220,44,'Дальше',advanceScene,{primary:true,size:16});
+}
+function drawDebrief() {
+  const end = state.session.ending;
+  if (!end) {
+    backdrop('dawn');
+    heading('Итог ещё не сформирован',100,160,28,COL.parchment);
+    button(100,240,240,46,'К карте',() => { state.screen='map'; },{primary:true});
+    return;
+  }
+  backdrop('dawn');
+  figure('bronn',1090,650,1.02);
+  panel(60,50,1160,620,.94);
+  heading('Поход завершён',100,108,13,COL.muted);
+  heading(end.title,100,156,42,COL.gold);
+  ctx.fillStyle = COL.parchment; ctx.font = '17px Georgia, serif';
+  drawLines(ctx, wrapText(ctx,end.text,760),100,204,25);
+  const losses = DATA.endings.endings.find(e => e.id === end.id).losses || [];
+  const shownLosses = losses.filter(l => !l.requiresFlag || state.session.flags.includes(l.requiresFlag)).map(l => l.text);
+  heading('Потери: ' + (shownLosses.length ? shownLosses.join(', ') : 'потерь нет'),100,360,14,COL.dim);
+  heading('Слово Бронна',100,410,13,COL.gold);
+  ctx.fillStyle = COL.dim; ctx.font = '15px Georgia, serif';
+  drawLines(ctx, wrapText(ctx,end.letter,760),100,442,22);
+  button(100,630,260,48,'Скачать журнал JSONL',() => logger.download(),{primary:true,size:15});
+  button(380,630,200,48,'В меню',() => { state.screen='title'; },{color:COL.muted,size:15});
+}
+function drawLogOverlay() {
+  panel(W-470,90,410,520,.96);
+  heading('ЖУРНАЛ ДЕЙСТВИЙ',W-440,132,16,COL.gold);
+  ctx.font = '12px monospace';
+  const items = logger.events.slice(-13).reverse();
+  items.forEach((e,i) => {
+    const detail = e.option || e.check || e.episode || e.ending || '';
+    ctx.fillStyle = i===0 ? COL.parchment : COL.muted;
+    ctx.fillText(`${e.t.slice(11,19)} ${e.event} ${detail}`,W-440,166+i*30);
+  });
+  button(W-440,570,360,36,'Закрыть (L)',() => { state.showLog=false; },{size:13,color:COL.muted});
+}
+
+/* ============================================================
+   8. INPUT / LOOP — точка входа, адаптив, requestAnimationFrame
+   ============================================================ */
+function pointer(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x:(e.clientX-r.left)/r.width*W, y:(e.clientY-r.top)/r.height*H };
+}
+canvas.addEventListener('pointermove', e => { state.mouse = pointer(e); });
+canvas.addEventListener('pointerdown', e => {
+  state.mouse = pointer(e);
+  for (let i=state.hitAreas.length-1;i>=0;i--) {
+    const a = state.hitAreas[i];
+    if (state.mouse.x>=a.x && state.mouse.x<=a.x+a.w && state.mouse.y>=a.y && state.mouse.y<=a.y+a.h) {
+      a.fn(); return;
+    }
+  }
+  if (state.screen === 'scene' && (state.session.phase === 'beats' || state.session.phase === 'outcome')) advanceScene();
+});
+window.addEventListener('keydown', e => {
+  if (e.key === 'l' || e.key === 'L') { state.showLog = !state.showLog; return; }
+  if (e.key === 'Escape') { goBack(); return; }
+  if ((e.key === ' ' || e.key === 'Enter') && state.screen === 'scene') { e.preventDefault(); advanceScene(); }
+});
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05,(now-last)/1000);
+  last = now; state.time += dt;
+  if (state.screen === 'scene' && state.reveal < state.fullText.length) {
+    state.reveal = Math.min(state.fullText.length, state.reveal + dt*70);
+  }
+  ctx.clearRect(0,0,W,H);
+  state.hitAreas = [];
+  if (state.screen === 'title') drawTitle();
+  else if (state.screen === 'map') drawMap();
+  else if (state.screen === 'scene') drawScene();
+  else if (state.screen === 'debrief') drawDebrief();
+  if (state.showLog) drawLogOverlay();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

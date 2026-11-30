@@ -11,7 +11,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "sprites:import": "node scripts/import-sprites.mjs",
-    "sprites:check": "node scripts/check-sprites.mjs"
+    "sprites:check": "node scripts/check-sprites.mjs",
+    "prototype:2d": "node scripts/build-2d-prototype.mjs"
   },
   "dependencies": {
     "phaser": "^3.80.1"
